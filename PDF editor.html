@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PDF editor</title>
+<meta name="claude:search" content="A PDF editor for organizing pages: open PDF files, drag thumbnails to reorder, rotate, duplicate, delete and merge pages, then save a new PDF. Looks like a light table of page thumbnails.">
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{--desk:#e7ebf0;--bar:#fff;--ink:#172033;--mut:#56617a;--line:#c5ccd8;--acc:#2448d8;--on:#fff;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--desk:#151a24;--bar:#202736;--ink:#e8ecf5;--mut:#a3adc2;--line:#3a4358;--acc:#8ea6ff;--on:#10152a;color-scheme:dark}}
+:root[data-theme=dark]{--desk:#151a24;--bar:#202736;--ink:#e8ecf5;--mut:#a3adc2;--line:#3a4358;--acc:#8ea6ff;--on:#10152a;color-scheme:dark}
+*{box-sizing:border-box}html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--desk);color:var(--ink);font:16px/1.5 "Atkinson Hyperlegible",system-ui,sans-serif;min-height:100vh}
+header{position:sticky;top:env(safe-area-inset-top,0px);z-index:2;background:var(--bar);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+h1{font-size:18px;margin:0 auto 0 0}
+button{font:inherit;font-size:14px;background:var(--bar);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:5px 11px;cursor:pointer}
+button.main{background:var(--acc);color:var(--on);border-color:var(--acc)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+#status{padding:8px 16px;margin:0;color:var(--mut)}
+#grid{list-style:none;margin:0;padding:8px 16px 48px;display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}
+li{border:2px solid transparent;border-radius:8px;padding:6px;text-align:center;cursor:grab}
+li.sel{border-color:var(--acc);background:var(--bar)}li.over{border-style:dashed;border-color:var(--acc)}
+.frame{aspect-ratio:1;display:grid;place-items:center;overflow:hidden}
+.frame img{max-width:92%;max-height:92%;background:#fff;box-shadow:0 1px 5px #0005}
+.cap{font-size:13px;color:var(--mut);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+li button{padding:2px 8px;margin:2px}
+#drop{display:block;margin:32px 16px;padding:56px 20px;border:2px dashed var(--line);border-radius:12px;text-align:center}
+[hidden]{display:none!important}
+</style></head><body>
+<header>
+<h1>PDF editor</h1>
+<button id="add">Add PDF</button><button id="all">Select all</button>
+<button id="left">Rotate left</button><button id="right">Rotate right</button>
+<button id="dup">Duplicate</button><button id="del">Delete</button><button id="undo">Undo</button>
+<button id="extract">Save selected</button><button id="save" class="main">Save PDF</button>
+<input type="file" id="file" accept="application/pdf" multiple hidden>
+</header>
+<p id="status" role="status"></p>
+<div id="drop"><p><b>Drop PDF files here</b></p><p>Your files stay in this browser. Add several to merge them.</p><button class="main" id="choose">Choose PDF</button></div>
+<ul id="grid"></ul>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+// State: the source files, plus an ordered list of pages that point into them.
+// Editing only changes this list; the PDF is rebuilt when you save.
+let sources=[],pages=[],history=[],selected=new Set(),uid=0,dragId=null;
+let downloads=null;
+if(window.claude&&claude.use)claude.use("downloads").then(d=>downloads=d);
+const say=t=>$("status").textContent=t;
+const snapshot=()=>{history.push(pages.map(p=>({...p})));if(history.length>50)history.shift()};
+
+async function open(files){
+  for(const f of files){
+    try{
+      say("Reading "+f.name+"…");
+      const bytes=new Uint8Array(await f.arrayBuffer());
+      const lib=await PDFLib.PDFDocument.load(bytes);
+      const pdf=await pdfjsLib.getDocument({data:bytes.slice(),isEvalSupported:false}).promise;
+      const src=sources.push({name:f.name,lib})-1,added=[];
+      for(let i=1;i<=pdf.numPages;i++){
+        say(`Drawing page ${i} of ${pdf.numPages}…`);
+        const page=await pdf.getPage(i),v=page.getViewport({scale:1});
+        const view=page.getViewport({scale:320/Math.max(v.width,v.height)});
+        const c=document.createElement("canvas");c.width=view.width;c.height=view.height;
+        await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
+        added.push({id:++uid,src,index:i-1,turn:0,thumb:c.toDataURL()});
+      }
+      snapshot();pages.push(...added);say("");draw();
+    }catch(e){
+      say(`Couldn’t open ${f.name}. ${/encrypt/i.test(e.message)?"It is password-protected or restricted; remove the protection first.":"Check that it is a valid PDF."}`);
+    }
+  }
+}
+
+function draw(){
+  $("grid").replaceChildren(...pages.map((p,n)=>{
+    const li=document.createElement("li");
+    li.draggable=true;li.tabIndex=0;li.className=selected.has(p.id)?"sel":"";
+    li.setAttribute("aria-label",`Page ${n+1}${selected.has(p.id)?", selected":""}`);
+    li.innerHTML=`<div class="frame"><img alt="" draggable="false"></div><div class="cap"></div><button aria-label="Move earlier">◀</button><button aria-label="Move later">▶</button>`;
+    const img=li.querySelector("img");img.src=p.thumb;img.style.transform=`rotate(${p.turn}deg)`;
+    li.querySelector(".cap").textContent=`${n+1} · ${sources[p.src].name}, p. ${p.index+1}`;
+    const pick=()=>{selected.has(p.id)?selected.delete(p.id):selected.add(p.id);draw();$("grid").children[n].focus()};
+    li.onclick=pick;
+    li.onkeydown=e=>{if(e.target===li&&(e.key==="Enter"||e.key===" ")){e.preventDefault();pick()}};
+    li.querySelectorAll("button").forEach((b,i)=>{
+      const to=n+(i?1:-1);b.disabled=to<0||to>=pages.length;
+      b.onclick=e=>{e.stopPropagation();move(p.id,to)};
+    });
+    li.ondragstart=e=>{dragId=p.id;e.dataTransfer.setData("text/plain",p.id)};
+    li.ondragend=()=>dragId=null;
+    li.ondragover=e=>{if(dragId){e.preventDefault();li.classList.add("over")}};
+    li.ondragleave=()=>li.classList.remove("over");
+    li.ondrop=e=>{if(dragId){e.preventDefault();e.stopPropagation();move(dragId,n)}};
+    return li;
+  }));
+  $("drop").hidden=pages.length>0;
+  for(const id of ["left","right","dup","del","extract"])$(id).disabled=!selected.size;
+  $("all").disabled=$("save").disabled=!pages.length;
+  $("undo").disabled=!history.length;
+}
+
+// Move one page, or the whole selection if the dragged page is part of it.
+function move(id,to){
+  const ids=selected.has(id)?selected:new Set([id]),target=pages[to];
+  if(ids.has(target.id))return;
+  const forward=pages.findIndex(p=>p.id===id)<to;
+  snapshot();
+  const moving=pages.filter(p=>ids.has(p.id)),rest=pages.filter(p=>!ids.has(p.id));
+  rest.splice(rest.indexOf(target)+(forward?1:0),0,...moving);
+  pages=rest;draw();
+}
+function edit(fn){snapshot();fn();draw()}
+const turn=d=>edit(()=>pages.forEach(p=>{if(selected.has(p.id))p.turn=(p.turn+d+360)%360}));
+$("left").onclick=()=>turn(-90);
+$("right").onclick=()=>turn(90);
+$("del").onclick=()=>edit(()=>{pages=pages.filter(p=>!selected.has(p.id));selected.clear()});
+$("dup").onclick=()=>edit(()=>{pages=pages.flatMap(p=>selected.has(p.id)?[p,{...p,id:++uid}]:[p])});
+$("undo").onclick=()=>{pages=history.pop();selected.clear();draw()};
+$("all").onclick=()=>{selected=new Set(selected.size===pages.length?[]:pages.map(p=>p.id));draw()};
+
+async function save(list,filename){
+  try{
+    say("Building PDF…");
+    const out=await PDFLib.PDFDocument.create();
+    for(const p of list){
+      const [page]=await out.copyPages(sources[p.src].lib,[p.index]);
+      page.setRotation(PDFLib.degrees((page.getRotation().angle+p.turn)%360));
+      out.addPage(page);
+    }
+    const data=new Blob([await out.save()],{type:"application/pdf"});
+    if(downloads)await downloads.save({filename,data});
+    else{const a=document.createElement("a");a.href=URL.createObjectURL(data);a.download=filename;a.click()}
+    say(`Prepared ${filename} (${list.length} page${list.length>1?"s":""}).`);
+  }catch(e){say("The PDF wasn’t saved. Try again and accept the download prompt.")}
+}
+$("save").onclick=()=>save(pages,"organized.pdf");
+$("extract").onclick=()=>save(pages.filter(p=>selected.has(p.id)),"selected-pages.pdf");
+
+$("add").onclick=$("choose").onclick=()=>$("file").click();
+$("file").onchange=e=>{open([...e.target.files]);e.target.value=""};
+document.ondragover=e=>e.preventDefault();
+document.ondrop=e=>{e.preventDefault();if(!dragId)open([...e.dataTransfer.files])};
+draw();
+</script></body></html>

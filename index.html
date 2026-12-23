@@ -42,13 +42,16 @@ dialog::backdrop{background:#000a}dialog canvas{display:block;margin:8px auto;ma
 <p id="status" role="status"></p>
 <div id="drop"><p><b>Drop PDF files here</b></p><p>Your files stay in this browser. Add several to merge them.</p><button class="main" id="choose">Choose PDF</button></div>
 <ul id="grid"></ul>
-<dialog id="scanbox" aria-label="Scan and OCR" style="width:min(380px,94vw);text-align:left">
+<dialog id="scanbox" aria-label="Scan and OCR" style="width:min(640px,96vw);text-align:left">
 <p><label>Enhance <select id="mode"><option value="">None</option><option value="gray" selected>Clean grayscale</option><option value="bw">Black and white</option></select></label></p>
+<p><label>Text clarity <input type="range" id="strength" min="1" max="4" value="2" style="vertical-align:middle"></label> <button id="try">Before and after</button></p>
+<div id="compare" hidden style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px"><figure style="margin:0">Before<canvas id="before" style="margin:0;width:100%"></canvas></figure><figure style="margin:0">After<canvas id="after" style="margin:0;width:100%"></canvas></figure></div>
+<p><label><input type="checkbox" id="retype" checked> Retype clear text in the same layout</label> <label>Font <select id="face"><option value="TimesRoman">Serif</option><option value="Helvetica">Sans</option><option value="Courier">Typewriter</option></select></label></p>
 <p><label><input type="checkbox" id="deskew" checked> Straighten tilted scans (with Enhance)</label><br>
 <label><input type="checkbox" id="ocr" checked> Make English text searchable</label><br>
 <label><input type="checkbox" id="force"> Include pages that already have text</label></p>
 <p><small>Enhancing turns a page into a picture, so its links and form fields are removed.</small></p>
-<p id="progress" role="status"></p><button id="run" class="main">Run on selected</button> <button id="stop">Close</button></dialog>
+<p id="progress" role="status"></p><div id="read" hidden style="white-space:pre-wrap;max-height:30vh;overflow:auto;border:1px solid var(--line);padding:8px;margin-bottom:8px;user-select:text"></div><button id="run" class="main">Run on selected</button> <button id="stop">Close</button></dialog>
 <dialog id="splitbox" aria-label="Split PDF" style="width:min(360px,94vw)"><p><label>Pages per file <input id="every" type="number" min="1" value="1" style="width:6em;font:inherit"></label></p><p id="plan"></p>
 <button id="dosplit" class="main">Save ZIP</button> <button id="cancel">Cancel</button></dialog>
 <dialog id="preview" aria-label="Page preview"><div id="ptitle"></div><canvas id="pcanvas"></canvas>
@@ -280,9 +283,9 @@ async function show(n){
   $("ptitle").textContent=`Page ${n+1} of ${pages.length}`;
   $("prev").disabled=!n;$("next").disabled=n===pages.length-1;
   if(!$("preview").open)$("preview").showModal();
-  if(p.scan?.jpg){
-    const bmp=await createImageBitmap(new Blob([p.scan.jpg],{type:"image/jpeg"}));
-    if(mine===job)paint($("pcanvas"),bmp,p.turn-p.thumbTurn);
+  if(p.scan){
+    const c=await renderEntry(p,1600);
+    if(mine===job)paint($("pcanvas"),c,0);
     return;
   }
   const page=await sources[p.src].pdf.getPage(p.index+1);
@@ -343,6 +346,16 @@ $("dosplit").onclick=async()=>{
   }catch(e){say("The ZIP wasn’t saved. Try again and accept the download prompt.")}
 };
 
+// Render a page exactly as it will be saved, with its longest side at the given size.
+async function renderEntry(p,size){
+  const task=pdfjsLib.getDocument({data:await build([p]),isEvalSupported:false});
+  const page=await (await task.promise).getPage(1),v=page.getViewport({scale:1});
+  const view=page.getViewport({scale:size/Math.max(v.width,v.height)});
+  const c=document.createElement("canvas");c.width=view.width;c.height=view.height;
+  await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
+  task.destroy();return c;
+}
+
 // Draw an image onto a canvas, turned by a multiple of 90 degrees.
 function paint(c,img,deg){
   const side=Math.abs(deg%180)===90;
@@ -386,9 +399,25 @@ function enhance(c,mode){
   const b=pg.getImageData(0,0,w,h).data,gray=new Float32Array(w*h);
   const lum=(a,i)=>.3*a[i]+.59*a[i+1]+.11*a[i+2];
   for(let i=0;i<gray.length;i++)gray[i]=Math.min(255,255*lum(d,i*4)/Math.max(100,lum(b,i*4)));
+  // Unsharp mask: push each pixel away from its local average, then darken faint strokes.
+  const amount=+$("strength").value,tmp=new Float32Array(w*h),soft=new Float32Array(w*h),R=3;
+  const blur=(from,to,len,lines,step,line)=>{
+    for(let l=0;l<lines;l++){
+      const at=i=>from[l*line+Math.min(len-1,Math.max(0,i))*step];
+      let sum=0;for(let i=-R;i<=R;i++)sum+=at(i);
+      for(let i=0;i<len;i++){to[l*line+i*step]=sum/(2*R+1);sum+=at(i+R+1)-at(i-R)}
+    }
+  };
+  // Auto levels: find how dark this page's ink really is, and stretch that to near black.
+  const hist=new Array(256).fill(0);let ink=0;
+  for(const v of gray)if(v<235){hist[v|0]++;ink++}
+  let black=0;for(let seen=0;black<200&&(seen+=hist[black])<ink*.15;black++);
+  for(let i=0;i<gray.length;i++)gray[i]=Math.max(0,Math.min(255,(gray[i]-black)*255/(245-black)));
+  blur(gray,tmp,w,h,1,w);blur(tmp,soft,h,w,w,1);
   for(let i=0;i<gray.length;i++){
-    const edge=i>=w&&i<gray.length-w?gray[i]*4-gray[i-1]-gray[i+1]-gray[i-w]-gray[i+w]:0;
-    let v=(gray[i]+.4*edge-40)*255/190;
+    const diff=gray[i]-soft[i];
+    let v=gray[i]+(Math.abs(diff)>2?amount*diff:0); // ignore tiny differences (noise)
+    v=255*Math.pow(Math.max(0,Math.min(1,v/255)),1+.3*amount); // darken faint strokes
     if(mode==="bw")v=v<170?0:255;
     d[i*4]=d[i*4+1]=d[i*4+2]=v;
   }
@@ -419,26 +448,42 @@ async function scanPage(p,mode,straighten,ocr,force){
   await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
   const W=c.width,H=c.height,scan={id:++scanId,words:[]},entry={...p,scan};
   if(mode){
+    enhance(c,mode); // first, so faint ink is dark enough to measure the tilt
     if(straighten){
       const a=skew(c);
       if(a){const r=canvas(W,H),g=r.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,W,H);
         g.translate(W/2,H/2);g.rotate(-a*Math.PI/180);g.drawImage(c,-W/2,-H/2);c=r}
     }
-    enhance(c,mode);
-    const blob=await new Promise(r=>c.toBlob(r,"image/jpeg",.82));
-    scan.jpg=new Uint8Array(await blob.arrayBuffer());
-    // Where the picture's bottom-left, bottom-right and top-left corners sit on the PDF page.
-    scan.quad=[[0,H],[W,H],[0,0]].map(q=>view.convertToPdfPoint(...q));
-    const k=320/Math.max(W,H),t=canvas(W*k|0,H*k|0);t.getContext("2d").drawImage(c,0,0,t.width,t.height);
-    entry.thumb=t.toDataURL();entry.thumbTurn=p.turn;
   }
   if(ocr){
     const {data}=await (await reader()).recognize(c,{},{blocks:true});
-    for(const b of data.blocks||[])for(const par of b.paragraphs)for(const l of par.lines)for(const w of l.words){
-      const n=l.baseline,cx=(w.bbox.x0+w.bbox.x1)/2; // baseline is reported per line
-      const y=n&&n.x1>n.x0?n.y0+(n.y1-n.y0)*(cx-n.x0)/(n.x1-n.x0):w.bbox.y1;
-      scan.words.push({text:w.text,a:view.convertToPdfPoint(w.bbox.x0,y),b:view.convertToPdfPoint(w.bbox.x1,y)});
+    const retype=mode&&$("retype").checked,g=c.getContext("2d");
+    g.setTransform(1,0,0,1,0,0); // straightening leaves the canvas turned
+    scan.face=$("face").value;
+    let line=0;
+    for(const b of data.blocks||[])for(const par of b.paragraphs)for(const l of par.lines){
+      line++;
+      // A box much narrower or wider than its neighbours suggests OCR cut or merged letters.
+      g.font="100px "+{TimesRoman:'"Times New Roman",serif',Helvetica:"Arial,sans-serif",Courier:"monospace"}[scan.face];
+      const ratio=w=>(w.bbox.x1-w.bbox.x0)/g.measureText(w.text).width;
+      const sorted=l.words.map(ratio).sort((a,b)=>a-b),usual=sorted[sorted.length>>1];
+      for(const w of l.words){
+        const {x0,y0,x1,y1}=w.bbox,n=l.baseline,cx=(x0+x1)/2;
+        const y=n&&n.x1>n.x0?n.y0+(n.y1-n.y0)*(cx-n.x0)/(n.x1-n.x0):y1;
+        // Only retype what was read with confidence; anything doubtful stays as scanned.
+        const redraw=retype&&w.confidence>=80&&Math.abs(ratio(w)/usual-1)<.14&&/^[ -~‘’“”–—£€]+$/.test(w.text)&&/[A-Za-z0-9]/.test(w.text);
+        if(redraw){g.fillStyle="#fff";const m=Math.max(3,(y1-y0)*.18);g.fillRect(x0-m,y0-m,x1-x0+2*m,y1-y0+2*m)}
+        scan.words.push({text:w.text,sure:w.confidence>=80,redraw,line,a:view.convertToPdfPoint(x0,y),b:view.convertToPdfPoint(x1,y)});
+      }
     }
+  }
+  if(mode){
+    const blob=await new Promise(r=>c.toBlob(r,"image/jpeg",.85));
+    scan.jpg=new Uint8Array(await blob.arrayBuffer());
+    // Where the picture's bottom-left, bottom-right and top-left corners sit on the PDF page.
+    scan.quad=[[0,H],[W,H],[0,0]].map(q=>view.convertToPdfPoint(...q));
+    const t=await renderEntry(entry,320);
+    entry.thumb=t.toDataURL();entry.thumbTurn=p.turn;
   }
   return entry;
 }
@@ -461,22 +506,51 @@ async function applyScan(doc,o,scan,font){
     page.drawImage(img,{x:0,y:0,width:1,height:1});
     page.pushOperators(L.popGraphicsState());
   }
-  page.pushOperators(L.pushGraphicsState(),L.setTextRenderingMode(L.TextRenderingMode.Invisible));
+  const face=scan.face?await doc.embedFont(L.StandardFonts[scan.face]):font;
+  const span=w=>Math.hypot(w.b[0]-w.a[0],w.b[1]-w.a[1]);
+  const fit=w=>{try{return span(w)/face.widthOfTextAtSize(w.text,1)}catch(e){return 0}};
+  // One type size per line (the middle value), so words don't jump in size.
+  const sizes={};
+  for(const w of scan.words){const v=fit(w);if(v)(sizes[w.line]||=[]).push(v)}
   for(const w of scan.words){
-    const dx=w.b[0]-w.a[0],dy=w.b[1]-w.a[1];
-    try{
-      const size=Math.hypot(dx,dy)/font.widthOfTextAtSize(w.text,1);
-      page.drawText(w.text+" ",{x:w.a[0],y:w.a[1],size,font,rotate:L.degrees(Math.atan2(dy,dx)*180/Math.PI)});
-    }catch(e){} // skips characters the built-in font can't write
+    const own=fit(w);if(!own)continue;
+    const list=sizes[w.line].slice().sort((x,y)=>x-y),size=list[list.length>>1];
+    page.pushOperators(L.pushGraphicsState(),L.setTextRenderingMode(w.redraw?L.TextRenderingMode.Fill:L.TextRenderingMode.Invisible),L.setCharacterSqueeze(100*own/size));
+    page.drawText(w.text,{x:w.a[0],y:w.a[1],size,font:face,color:L.rgb(0,0,0),rotate:L.degrees(Math.atan2(w.b[1]-w.a[1],w.b[0]-w.a[0])*180/Math.PI)});
+    page.pushOperators(L.popGraphicsState());
   }
-  page.pushOperators(L.popGraphicsState());
 }
 
-$("scan").onclick=()=>{$("progress").textContent=`${selected.size} page${selected.size>1?"s":""} selected.`;$("scanbox").showModal()};
+$("scan").onclick=()=>{$("progress").textContent=`${selected.size} page${selected.size>1?"s":""} selected.`;$("compare").hidden=$("read").hidden=true;$("scanbox").showModal()};
 $("stop").onclick=()=>{if(running){stopped=true;$("progress").textContent="Stopping after this page…"}else $("scanbox").close()};
 $("scanbox").oncancel=e=>{if(running)e.preventDefault()};
+$("try").onclick=async()=>{
+  const p=pages.find(x=>selected.has(x.id)),mode=$("mode").value;
+  if(!mode)return void($("progress").textContent="Choose an Enhance option to compare.");
+  $("progress").textContent="Preparing comparison…";
+  const r=await scanPage(p,mode,$("deskew").checked,$("retype").checked,true);
+  const page=await sources[p.src].pdf.getPage(p.index+1),rotation=(page.rotate+p.turn)%360;
+  const after=await renderEntry(r,2000);
+  const view=page.getViewport({scale:after.width/page.getViewport({scale:1,rotation}).width,rotation});
+  const before=canvas(after.width,after.height);
+  await page.render({canvasContext:before.getContext("2d"),viewport:view}).promise;
+  // Show the same close-up of both, so small letters can be judged.
+  for(const [id,img] of [["before",before],["after",after]]){
+    const c=$(id),w=img.width*.5,h=img.height*.2;c.width=w;c.height=h;
+    c.getContext("2d").drawImage(img,img.width*.1,img.height*.1,w,h,0,0,w,h);
+  }
+  $("compare").hidden=false;$("progress").textContent="Close-up of the first selected page.";
+};
+// What OCR read, with doubtful words highlighted.
+function showText(list){
+  const box=$("read");box.replaceChildren();
+  for(const p of list)for(const w of p.scan.words){
+    const el=document.createElement(w.sure?"span":"mark");el.textContent=w.text;box.append(el," ");
+  }
+  box.hidden=!box.childNodes.length;
+}
 $("run").onclick=async()=>{
-  const mode=$("mode").value,ocr=$("ocr").checked;
+  const retype=$("retype").checked,mode=$("mode").value||(retype?"gray":""),ocr=$("ocr").checked||retype;
   if(!mode&&!ocr)return void($("progress").textContent="Choose an enhancement, text recognition, or both.");
   const todo=pages.filter(p=>selected.has(p.id)),done=new Map();let skipped=0;
   running=true;stopped=false;$("run").disabled=true;$("stop").textContent="Stop";
@@ -486,9 +560,10 @@ $("run").onclick=async()=>{
       const r=await scanPage(todo[i],mode,$("deskew").checked,ocr,$("force").checked);
       r?done.set(r.id,r):skipped++;
     }
+    showText([...done.values()]);
     if(done.size)edit(()=>pages=pages.map(p=>done.get(p.id)||p));
     const words=[...done.values()].reduce((n,p)=>n+p.scan.words.length,0);
-    $("progress").textContent=`Updated ${done.size} page(s), found ${words} words${skipped?`, skipped ${skipped} that already had text`:""}. Save the PDF to keep this.`;
+    $("progress").textContent=`Updated ${done.size} page(s), found ${words} words${skipped?`, skipped ${skipped} that already had text`:""}. Highlighted words are uncertain. Save the PDF to keep this.`;
   }catch(e){engine=null;$("progress").textContent="Processing failed. Text recognition may be blocked here; try again with it turned off."}
   running=false;$("run").disabled=false;$("stop").textContent="Close";
 };

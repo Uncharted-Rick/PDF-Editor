@@ -45,6 +45,10 @@ dialog::backdrop{background:#000a}dialog canvas{display:block;margin:8px auto;ma
 <dialog id="scanbox" aria-label="Scan and OCR" style="width:min(640px,96vw);text-align:left">
 <p><label>Enhance <select id="mode"><option value="">None</option><option value="gray" selected>Clean grayscale</option><option value="bw">Black and white</option></select></label></p>
 <p><label>Text clarity <input type="range" id="strength" min="1" max="4" value="2" style="vertical-align:middle"></label> <button id="try">Before and after</button></p>
+<p style="margin-bottom:4px"><b>Highlight what to enhance</b> (drag on the page; none means the whole page) <button id="unmark">Clear highlights</button></p>
+<canvas id="pick" style="margin:0 auto;max-height:45vh;cursor:crosshair;touch-action:none;border:1px solid var(--line)"></canvas>
+<p><label><input type="checkbox" id="remember" checked> Remember these choices for similar documents</label></p>
+<details><summary>Scan history</summary><ul id="history" style="padding-left:18px"></ul></details>
 <div id="compare" hidden style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px"><figure style="margin:0">Before<canvas id="before" style="margin:0;width:100%"></canvas></figure><figure style="margin:0">After<canvas id="after" style="margin:0;width:100%"></canvas></figure></div>
 <p><label><input type="checkbox" id="retype" checked> Retype clear text in the same layout</label> <label>Font <select id="face"><option value="TimesRoman">Serif</option><option value="Helvetica">Sans</option><option value="Courier">Typewriter</option></select></label></p>
 <p><label><input type="checkbox" id="deskew" checked> Straighten tilted scans (with Enhance)</label><br>
@@ -442,17 +446,14 @@ async function reader(){
 async function scanPage(p,mode,straighten,ocr,force){
   const page=await sources[p.src].pdf.getPage(p.index+1);
   if(!force&&(await page.getTextContent()).items.map(t=>t.str).join("").trim().length>20)return null;
-  const rotation=(page.rotate+p.turn)%360,one=page.getViewport({scale:1,rotation});
-  const view=page.getViewport({scale:Math.min(3.5,3000/Math.max(one.width,one.height)),rotation});
-  let c=canvas(Math.round(view.width),Math.round(view.height));
-  await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
+  const made=await prepare(p,mode,straighten),{view}=made;
+  let c=made.c;
   const W=c.width,H=c.height,scan={id:++scanId,words:[]},entry={...p,scan};
   if(mode){
-    enhance(c,mode); // first, so faint ink is dark enough to measure the tilt
-    if(straighten){
-      const a=skew(c);
-      if(a){const r=canvas(W,H),g=r.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,W,H);
-        g.translate(W/2,H/2);g.rotate(-a*Math.PI/180);g.drawImage(c,-W/2,-H/2);c=r}
+    if(!regions.length)c=made.e;
+    else{ // copy only the highlighted areas from the enhanced page
+      const g=c.getContext("2d");g.setTransform(1,0,0,1,0,0);
+      for(const [x,y,w,h] of regions)g.drawImage(made.e,x*W,y*H,w*W,h*H,x*W,y*H,w*W,h*H);
     }
   }
   if(ocr){
@@ -471,7 +472,8 @@ async function scanPage(p,mode,straighten,ocr,force){
         const {x0,y0,x1,y1}=w.bbox,n=l.baseline,cx=(x0+x1)/2;
         const y=n&&n.x1>n.x0?n.y0+(n.y1-n.y0)*(cx-n.x0)/(n.x1-n.x0):y1;
         // Only retype what was read with confidence; anything doubtful stays as scanned.
-        const redraw=retype&&w.confidence>=80&&Math.abs(ratio(w)/usual-1)<.14&&/^[ -~‘’“”–—£€]+$/.test(w.text)&&/[A-Za-z0-9]/.test(w.text);
+        const inside=!regions.length||regions.some(([x,y,a,b])=>cx>=x*W&&cx<=(x+a)*W&&(y0+y1)/2>=y*H&&(y0+y1)/2<=(y+b)*H);
+        const redraw=inside&&retype&&w.confidence>=80&&Math.abs(ratio(w)/usual-1)<.14&&/^[ -~‘’“”–—£€]+$/.test(w.text)&&/[A-Za-z0-9]/.test(w.text);
         if(redraw){g.fillStyle="#fff";const m=Math.max(3,(y1-y0)*.18);g.fillRect(x0-m,y0-m,x1-x0+2*m,y1-y0+2*m)}
         scan.words.push({text:w.text,sure:w.confidence>=80,redraw,line,a:view.convertToPdfPoint(x0,y),b:view.convertToPdfPoint(x1,y)});
       }
@@ -521,7 +523,7 @@ async function applyScan(doc,o,scan,font){
   }
 }
 
-$("scan").onclick=()=>{$("progress").textContent=`${selected.size} page${selected.size>1?"s":""} selected.`;$("compare").hidden=$("read").hidden=true;$("scanbox").showModal()};
+$("scan").onclick=()=>{$("progress").textContent=`${selected.size} page${selected.size>1?"s":""} selected.`;$("compare").hidden=$("read").hidden=true;$("scanbox").showModal();regions=[];matched=null;base=null;$("pick").width=0;list();load(true)};
 $("stop").onclick=()=>{if(running){stopped=true;$("progress").textContent="Stopping after this page…"}else $("scanbox").close()};
 $("scanbox").oncancel=e=>{if(running)e.preventDefault()};
 $("try").onclick=async()=>{
@@ -531,13 +533,14 @@ $("try").onclick=async()=>{
   const r=await scanPage(p,mode,$("deskew").checked,$("retype").checked,true);
   const page=await sources[p.src].pdf.getPage(p.index+1),rotation=(page.rotate+p.turn)%360;
   const after=await renderEntry(r,2000);
+  const [fx,fy]=regions[0]||[.1,.1];
   const view=page.getViewport({scale:after.width/page.getViewport({scale:1,rotation}).width,rotation});
   const before=canvas(after.width,after.height);
   await page.render({canvasContext:before.getContext("2d"),viewport:view}).promise;
   // Show the same close-up of both, so small letters can be judged.
   for(const [id,img] of [["before",before],["after",after]]){
     const c=$(id),w=img.width*.5,h=img.height*.2;c.width=w;c.height=h;
-    c.getContext("2d").drawImage(img,img.width*.1,img.height*.1,w,h,0,0,w,h);
+    c.getContext("2d").drawImage(img,img.width*Math.min(.5,fx),img.height*Math.min(.8,fy),w,h,0,0,w,h);
   }
   $("compare").hidden=false;$("progress").textContent="Close-up of the first selected page.";
 };
@@ -549,6 +552,99 @@ function showText(list){
   }
   box.hidden=!box.childNodes.length;
 }
+// Straighten one page and make an enhanced copy of it.
+async function prepare(p,mode,straighten){
+  const page=await sources[p.src].pdf.getPage(p.index+1),rotation=(page.rotate+p.turn)%360;
+  const one=page.getViewport({scale:1,rotation});
+  const view=page.getViewport({scale:Math.min(3.5,3000/Math.max(one.width,one.height)),rotation});
+  let c=canvas(Math.round(view.width),Math.round(view.height));
+  await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
+  let e=canvas(c.width,c.height);e.getContext("2d").drawImage(c,0,0);
+  enhance(e,mode||"gray");
+  const a=straighten&&mode?skew(e):0;
+  if(a){
+    const turned=src=>{
+      const r=canvas(src.width,src.height),g=r.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,r.width,r.height);
+      g.translate(r.width/2,r.height/2);g.rotate(-a*Math.PI/180);g.drawImage(src,-r.width/2,-r.height/2);return r;
+    };
+    c=turned(c);e=turned(e);
+  }
+  return {view,c,e};
+}
+// A layout fingerprint: how much ink falls in each cell of a 16 x 20 grid. No text is kept.
+function fingerprint(e){
+  const c=canvas(16,20),g=c.getContext("2d");g.imageSmoothingQuality="high";g.drawImage(e,0,0,16,20);
+  const d=g.getImageData(0,0,16,20).data,v=[];
+  for(let i=0;i<d.length;i+=4)v.push(255-d[i]);
+  return {grid:v,shape:e.width/e.height};
+}
+// 1 means the same layout. Documents of a different shape never match.
+function alike(a,b){
+  if(Math.abs(a.shape/b.shape-1)>.06)return 0;
+  const mean=v=>v.reduce((s,x)=>s+x,0)/v.length,ma=mean(a.grid),mb=mean(b.grid);
+  let ab=0,aa=0,bb=0;
+  a.grid.forEach((x,i)=>{const y=b.grid[i]-mb;x-=ma;ab+=x*y;aa+=x*x;bb+=y*y});
+  return aa&&bb?ab/Math.sqrt(aa*bb):0;
+}
+// History lives in this browser only.
+const KEY="pdfeditor-scan-history";
+let memory=[],regions=[],base=null,print=null,matched=null,drag=null;
+try{memory=JSON.parse(localStorage.getItem(KEY))||[]}catch(e){}
+function store(){try{localStorage.setItem(KEY,JSON.stringify(memory))}catch(e){$("progress").textContent="This browser won’t keep history after you close the page."}}
+const FIELDS=["mode","strength","face","deskew","retype","ocr"];
+const box=id=>$(id).type==="checkbox";
+function apply(m){
+  matched=m;regions=m.regions.map(r=>[...r]);
+  for(const k of FIELDS)if(box(k))$(k).checked=m.settings[k];else $(k).value=m.settings[k];
+}
+function remember(name){
+  const settings=Object.fromEntries(FIELDS.map(k=>[k,box(k)?$(k).checked:$(k).value]));
+  let m=memory.includes(matched)&&alike(matched.print,print)>.8?matched:null;
+  if(!m){m={name,uses:0};memory.unshift(m)}
+  Object.assign(m,{print,settings,regions,uses:m.uses+1,date:new Date().toLocaleDateString()});
+  matched=m;memory=memory.slice(0,50);store();list();
+}
+function list(){
+  $("history").replaceChildren(...memory.map(m=>{
+    const li=document.createElement("li"),use=document.createElement("button"),drop=document.createElement("button");
+    li.append(`${m.name}: ${m.regions.length||"whole page,"} ${m.regions.length?"highlight(s),":""} used ${m.uses}×, ${m.date} `,use," ",drop);
+    use.textContent="Use";use.onclick=async()=>{apply(m);await load(false)};
+    drop.textContent="Forget";drop.onclick=()=>{memory=memory.filter(x=>x!==m);store();list()};
+    return li;
+  }));
+}
+function paintPick(){
+  const c=$("pick"),g=c.getContext("2d");if(!base)return;
+  c.width=base.width;c.height=base.height;g.drawImage(base,0,0);
+  g.fillStyle="#ffd60055";g.strokeStyle="#c58b00";g.lineWidth=2;
+  for(const [x,y,w,h] of drag?[...regions,drag.r]:regions){g.fillRect(x*c.width,y*c.height,w*c.width,h*c.height);g.strokeRect(x*c.width,y*c.height,w*c.width,h*c.height)}
+}
+// Show the first selected page, and look for a remembered layout like it.
+async function load(search){
+  const p=pages.find(x=>selected.has(x.id));
+  const made=await prepare(p,$("mode").value||"gray",$("deskew").checked);
+  const k=Math.min(1,700/made.c.width);
+  base=canvas(made.c.width*k|0,made.c.height*k|0);base.getContext("2d").drawImage(made.c,0,0,base.width,base.height);
+  print=fingerprint(made.e);
+  if(search){
+    const best=memory.map(m=>[alike(m.print,print),m]).sort((a,b)=>b[0]-a[0])[0];
+    if(best&&best[0]>.8){
+      apply(best[1]);
+      $("progress").textContent=`Looks like “${best[1].name}” (${Math.round(best[0]*100)}% similar). Its highlights and settings are loaded.`;
+    }
+  }
+  paintPick();
+}
+const point=e=>{const r=$("pick").getBoundingClientRect(),f=v=>Math.min(1,Math.max(0,v));return [f((e.clientX-r.left)/r.width),f((e.clientY-r.top)/r.height)]};
+$("pick").onpointerdown=e=>{if(running)return;$("pick").setPointerCapture(e.pointerId);const p=point(e);drag={from:p,r:[...p,0,0]}};
+$("pick").onpointermove=e=>{
+  if(!drag)return;const [x,y]=point(e),[a,b]=drag.from;
+  drag.r=[Math.min(a,x),Math.min(b,y),Math.abs(x-a),Math.abs(y-b)];paintPick();
+};
+$("pick").onpointerup=$("pick").onpointercancel=()=>{if(drag&&drag.r[2]>.01&&drag.r[3]>.005)regions.push(drag.r);drag=null;paintPick()};
+$("unmark").onclick=()=>{regions=[];paintPick()};
+$("deskew").onchange=()=>load(false);
+
 $("run").onclick=async()=>{
   const retype=$("retype").checked,mode=$("mode").value||(retype?"gray":""),ocr=$("ocr").checked||retype;
   if(!mode&&!ocr)return void($("progress").textContent="Choose an enhancement, text recognition, or both.");
@@ -560,6 +656,7 @@ $("run").onclick=async()=>{
       const r=await scanPage(todo[i],mode,$("deskew").checked,ocr,$("force").checked);
       r?done.set(r.id,r):skipped++;
     }
+    if(done.size&&$("remember").checked&&print)remember(sources[todo[0].src].name);
     showText([...done.values()]);
     if(done.size)edit(()=>pages=pages.map(p=>done.get(p.id)||p));
     const words=[...done.values()].reduce((n,p)=>n+p.scan.words.length,0);

@@ -26,6 +26,12 @@ li.sel{border-color:var(--acc);background:var(--bar)}li.over{border-style:dashed
 li button{padding:2px 8px;margin:2px}
 #drop{display:block;margin:32px 16px;padding:56px 20px;border:2px dashed var(--line);border-radius:12px;text-align:center}
 [hidden]{display:none!important}
+#work{display:grid;grid-template-columns:minmax(0,1fr);align-items:start}
+#side{margin:8px 16px;padding:12px;background:var(--bar);border:1px solid var(--line);border-radius:10px;order:-1;text-align:center}
+@media(min-width:800px){#work.has{grid-template-columns:minmax(0,1fr) 380px}#side{order:0;position:sticky;top:120px}}
+.views{display:flex;gap:8px;margin:8px 0;align-items:start;justify-content:center}.views figure{margin:0;flex:1;min-width:0;font-size:13px}
+.views canvas{display:block;max-width:100%;max-height:60vh;margin:0 auto;border:1px solid var(--line);background:#fff}
+button[aria-pressed=true]{border-color:var(--acc);color:var(--acc);font-weight:700}
 #tools{display:contents}h1 small{font-size:12px;font-weight:400;color:var(--mut)}
 @media(max-width:600px){header{padding:8px;gap:6px}#tools{display:flex;order:1;width:100%;gap:6px;overflow-x:auto;padding:3px}#tools button{flex:none}}
 dialog{width:min(900px,96vw);max-height:92vh;border:1px solid var(--line);border-radius:10px;background:var(--bar);color:var(--ink);padding:12px;text-align:center}
@@ -41,7 +47,10 @@ dialog::backdrop{background:#000a}dialog canvas{display:block;margin:8px auto;ma
 </header>
 <p id="status" role="status"></p>
 <div id="drop"><p><b>Drop PDF files here</b></p><p>Your files stay in this browser. Add several to merge them.</p><button class="main" id="choose">Choose PDF</button></div>
-<ul id="grid"></ul>
+<div id="work"><ul id="grid"></ul>
+<aside id="side" aria-label="Selected page preview" hidden><b id="sidetitle"></b>
+<div id="sidetabs" role="group" aria-label="Version"><button data-v="before">Before</button> <button data-v="after">After</button> <button data-v="both">Both</button></div>
+<div id="sideview" class="views"></div><button id="enlarge">Open large</button></aside></div>
 <dialog id="scanbox" aria-label="Scan and OCR" style="width:min(640px,96vw);text-align:left">
 <p><label>Enhance <select id="mode"><option value="">None</option><option value="gray" selected>Clean grayscale</option><option value="bw">Black and white</option></select></label></p>
 <p><label>Text clarity <input type="range" id="strength" min="1" max="4" value="2" style="vertical-align:middle"></label> <button id="try">Before and after</button></p>
@@ -55,7 +64,9 @@ dialog::backdrop{background:#000a}dialog canvas{display:block;margin:8px auto;ma
 <label><input type="checkbox" id="ocr" checked> Make English text searchable</label><br>
 <label><input type="checkbox" id="force"> Include pages that already have text</label></p>
 <p><small>Enhancing turns a page into a picture, so its links and form fields are removed.</small></p>
-<p id="progress" role="status"></p><div id="read" hidden style="white-space:pre-wrap;max-height:30vh;overflow:auto;border:1px solid var(--line);padding:8px;margin-bottom:8px;user-select:text"></div><button id="run" class="main">Run on selected</button> <button id="stop">Close</button></dialog>
+<p id="progress" role="status"></p><section id="result" hidden aria-label="Scan result"><b id="restitle"></b>
+<div id="restabs" role="group" aria-label="Version"><button data-v="before">Before</button> <button data-v="after">After</button> <button data-v="both">Both</button> <button id="resprev">Previous page</button> <button id="resnext">Next page</button></div>
+<div id="resview" class="views"></div></section><div id="read" hidden style="white-space:pre-wrap;max-height:30vh;overflow:auto;border:1px solid var(--line);padding:8px;margin-bottom:8px;user-select:text"></div><button id="run" class="main">Run on selected</button> <button id="stop">Close</button></dialog>
 <dialog id="splitbox" aria-label="Split PDF" style="width:min(360px,94vw)"><p><label>Pages per file <input id="every" type="number" min="1" value="1" style="width:6em;font:inherit"></label></p><p id="plan"></p>
 <button id="dosplit" class="main">Save ZIP</button> <button id="cancel">Cancel</button></dialog>
 <dialog id="preview" aria-label="Page preview"><div id="ptitle"></div><canvas id="pcanvas"></canvas>
@@ -92,7 +103,7 @@ async function open(files){
         await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
         added.push({id:++uid,src,index:i-1,turn:0,thumb:c.toDataURL()});
       }
-      const fresh=!pages.length;snapshot();pages.push(...added);if(fresh)clean=sig();say("");draw();
+      const fresh=!pages.length;snapshot();pages.push(...added);if(!selected.size&&added.length){selected.add(added[0].id);anchor=added[0].id}if(fresh)clean=sig();say("");draw();
     }catch(e){
       say(`Couldn’t open ${f.name}. ${/encrypt/i.test(e.message)?"It is password-protected or restricted; remove the protection first.":"Check that it is a valid PDF."}`);
     }
@@ -132,6 +143,7 @@ function draw(){
   $("split").disabled=pages.length<2;
   $("undo").disabled=!history.length;$("redo").disabled=!future.length;
   $("dirty").hidden=!unsaved();
+  side();
 }
 
 // Move one page, or the whole selection if the dragged page is part of it.
@@ -360,6 +372,50 @@ async function renderEntry(p,size){
   task.destroy();return c;
 }
 
+// "Before" is the page as uploaded; "after" includes the scan changes. Both include your rotation.
+async function picture(p,before){
+  if(p.scan&&!before)return renderEntry(p,1200);
+  const page=await sources[p.src].pdf.getPage(p.index+1),rotation=(page.rotate+p.turn)%360;
+  const v=page.getViewport({scale:1,rotation}),view=page.getViewport({scale:1200/Math.max(v.width,v.height),rotation});
+  const c=document.createElement("canvas");c.width=view.width;c.height=view.height;
+  await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
+  return c;
+}
+async function versions(holder,p,mode){
+  const kinds=!p.scan?["before"]:mode==="both"?["before","after"]:[mode];
+  const job=holder.job=(holder.job||0)+1,figures=[];
+  for(const k of kinds){
+    const f=document.createElement("figure");
+    f.append(p.scan?(k==="before"?"Before":"After"):"",await picture(p,k==="before"));figures.push(f);
+  }
+  if(job===holder.job)holder.replaceChildren(...figures); // ignore slower, older requests
+}
+const press=(id,mode)=>$(id).querySelectorAll("[data-v]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.v===mode));
+
+let sideMode="after",sideKey="",current=null,results=[],shown=0,resMode="both";
+function side(){
+  current=pages.find(p=>p.id===anchor&&selected.has(p.id))||pages.find(p=>selected.has(p.id));
+  $("side").hidden=!current;$("work").classList.toggle("has",!!current);
+  if(!current){sideKey="";return}
+  $("sidetitle").textContent=`Preview: page ${pages.indexOf(current)+1} of ${pages.length}`;
+  $("sidetabs").hidden=!current.scan;press("sidetabs",sideMode);
+  const key=[current.id,current.turn,current.scan?.id,sideMode].join();
+  if(key===sideKey)return;
+  sideKey=key;versions($("sideview"),current,sideMode).catch(()=>sideKey="");
+}
+function result(){
+  const p=results[shown];
+  $("restitle").textContent=`Scan result ${shown+1} of ${results.length}`;press("restabs",resMode);
+  $("resprev").hidden=$("resnext").hidden=results.length<2;
+  $("resprev").disabled=!shown;$("resnext").disabled=shown===results.length-1;
+  return versions($("resview"),p,resMode);
+}
+$("sidetabs").onclick=e=>{if(e.target.dataset.v){sideMode=e.target.dataset.v;side()}};
+$("restabs").onclick=e=>{if(e.target.dataset.v){resMode=e.target.dataset.v;result()}};
+$("resprev").onclick=()=>{shown--;result()};
+$("resnext").onclick=()=>{shown++;result()};
+$("enlarge").onclick=()=>show(pages.indexOf(current));
+
 // Draw an image onto a canvas, turned by a multiple of 90 degrees.
 function paint(c,img,deg){
   const side=Math.abs(deg%180)===90;
@@ -473,9 +529,10 @@ async function scanPage(p,mode,straighten,ocr,force){
         const y=n&&n.x1>n.x0?n.y0+(n.y1-n.y0)*(cx-n.x0)/(n.x1-n.x0):y1;
         // Only retype what was read with confidence; anything doubtful stays as scanned.
         const inside=!regions.length||regions.some(([x,y,a,b])=>cx>=x*W&&cx<=(x+a)*W&&(y0+y1)/2>=y*H&&(y0+y1)/2<=(y+b)*H);
-        const redraw=inside&&retype&&w.confidence>=80&&Math.abs(ratio(w)/usual-1)<.14&&/^[ -~‘’“”–—£€]+$/.test(w.text)&&/[A-Za-z0-9]/.test(w.text);
+        const redraw=inside&&retype&&!/[\[\]{}|\\]/.test(w.text)&& // brackets and bars are usually a misread I or l
+          w.confidence>=80&&Math.abs(ratio(w)/usual-1)<.14&&/^[ -~‘’“”–—£€]+$/.test(w.text)&&/[A-Za-z0-9]/.test(w.text);
         if(redraw){g.fillStyle="#fff";const m=Math.max(3,(y1-y0)*.18);g.fillRect(x0-m,y0-m,x1-x0+2*m,y1-y0+2*m)}
-        scan.words.push({text:w.text,sure:w.confidence>=80,redraw,line,a:view.convertToPdfPoint(x0,y),b:view.convertToPdfPoint(x1,y)});
+        scan.words.push({text:w.text,sure:w.confidence>=80&&!/[\[\]{}|\\]/.test(w.text),redraw,line,a:view.convertToPdfPoint(x0,y),b:view.convertToPdfPoint(x1,y)});
       }
     }
   }
@@ -523,7 +580,7 @@ async function applyScan(doc,o,scan,font){
   }
 }
 
-$("scan").onclick=()=>{$("progress").textContent=`${selected.size} page${selected.size>1?"s":""} selected.`;$("compare").hidden=$("read").hidden=true;$("scanbox").showModal();regions=[];matched=null;base=null;$("pick").width=0;list();load(true)};
+$("scan").onclick=()=>{$("progress").textContent=`${selected.size} page${selected.size>1?"s":""} selected.`;$("compare").hidden=$("read").hidden=$("result").hidden=true;$("scanbox").showModal();regions=[];matched=null;base=null;$("pick").width=0;list();load(true)};
 $("stop").onclick=()=>{if(running){stopped=true;$("progress").textContent="Stopping after this page…"}else $("scanbox").close()};
 $("scanbox").oncancel=e=>{if(running)e.preventDefault()};
 $("try").onclick=async()=>{
@@ -657,12 +714,14 @@ $("run").onclick=async()=>{
       r?done.set(r.id,r):skipped++;
     }
     if(done.size&&$("remember").checked&&print)remember(sources[todo[0].src].name);
-    showText([...done.values()]);
+    results=[...done.values()];shown=0;$("compare").hidden=true;$("result").hidden=!results.length;
+    showText(results);
     if(done.size)edit(()=>pages=pages.map(p=>done.get(p.id)||p));
     const words=[...done.values()].reduce((n,p)=>n+p.scan.words.length,0);
     $("progress").textContent=`Updated ${done.size} page(s), found ${words} words${skipped?`, skipped ${skipped} that already had text`:""}. Highlighted words are uncertain. Save the PDF to keep this.`;
   }catch(e){engine=null;$("progress").textContent="Processing failed. Text recognition may be blocked here; try again with it turned off."}
-  running=false;$("run").disabled=false;$("stop").textContent="Close";
+  running=false;$("run").disabled=false;
+  if(!$("result").hidden){await result();$("result").scrollIntoView({block:"nearest"})}$("stop").textContent="Close";
 };
 
 $("save").onclick=()=>save(pages,"organized.pdf");

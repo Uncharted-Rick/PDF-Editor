@@ -38,6 +38,11 @@ button[aria-pressed=true]{border-color:var(--acc);color:var(--acc);font-weight:7
 @media(max-width:600px){header{padding:8px;gap:6px}#tools{display:flex;order:1;width:100%;gap:6px;overflow-x:auto;padding:3px}#tools button{flex:none}}
 dialog{width:min(900px,96vw);max-height:92vh;border:1px solid var(--line);border-radius:10px;background:var(--bar);color:var(--ink);padding:12px;text-align:center}
 dialog::backdrop{background:#000a}dialog canvas{display:block;margin:8px auto;max-width:100%;max-height:70vh;background:#fff}
+/* Large previews */
+@media(min-width:800px){#work.has{grid-template-columns:minmax(0,2fr) minmax(0,3fr)}#side{max-height:calc(100vh - 130px);overflow:auto}}
+#side .views:not(.zoomed) canvas{width:100%;max-height:none}
+#preview,#scanbox,#docbox,#editor{width:98vw!important;max-width:98vw;max-height:96vh}
+.views:not(.zoomed) canvas{max-height:82vh}#preview canvas:not(.zoomed){max-height:80vh}#edbox:not(.zoomed) canvas{max-height:82vh}
 </style></head><body>
 <header>
 <h1>PDF editor <small id="dirty" hidden>Unsaved changes</small></h1>
@@ -390,9 +395,9 @@ async function renderEntry(p,size){
 
 // "Before" is the page as uploaded; "after" includes the scan changes. Both include your rotation.
 async function picture(p,before){
-  if((p.scan||p.edits)&&!before)return renderEntry(p,1200);
+  if((p.scan||p.edits)&&!before)return renderEntry(p,2000);
   const page=await sources[p.src].pdf.getPage(p.index+1),rotation=(page.rotate+p.turn)%360;
-  const v=page.getViewport({scale:1,rotation}),view=page.getViewport({scale:1200/Math.max(v.width,v.height),rotation});
+  const v=page.getViewport({scale:1,rotation}),view=page.getViewport({scale:2000/Math.max(v.width,v.height),rotation});
   const c=document.createElement("canvas");c.width=view.width;c.height=view.height;
   await page.render({canvasContext:c.getContext("2d"),viewport:view}).promise;
   return c;
